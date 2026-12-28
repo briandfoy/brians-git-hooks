@@ -1,0 +1,42 @@
+#!/usr/bin/env perl
+use v5.30;
+use warnings;
+
+# Fail if this branch on origin, or else github, has commits we don't
+chomp( my $branch = `git symbolic-ref --quiet --short HEAD` );
+exit 0 unless length $branch;   # detached HEAD
+
+my %remotes = map { chomp; $_ => 1 } `git remote`;
+my( $remote ) = grep { $remotes{$_} } qw(origin github);
+exit 0 unless defined $remote;
+
+my $ref = "refs/heads/$branch";
+my $pid = open( my $ls, '-|' ) // die "Can't fork: $!\n";
+unless( $pid ) {
+	$ENV{GIT_TERMINAL_PROMPT} = 0;   # never stop to ask for a password
+	$ENV{SSH_ASKPASS}         = '/usr/bin/false';
+	$ENV{SSH_ASKPASS_REQUIRE} = 'force';
+	open STDERR, '>', '/dev/null';   # a leftover ssh would hold it open
+	alarm 5;                         # still set after the exec
+	exec( qw(git ls-remote), $remote, $ref ) or exit 1;
+}
+my( $sha ) = map { /^(\S+)\t\Q$ref\E$/ ? $1 : () } <$ls>;
+unless( close $ls ) {
+	say STDERR "Couldn't check $remote for new commits. Committing anyway.";
+	exit 0;
+}
+exit 0 unless defined $sha;     # the remote doesn't have this branch
+
+my @heads = 'HEAD';
+chomp( my $merge_file = `git rev-parse --git-path MERGE_HEAD` );
+if( open my $merge, '<', $merge_file ) {   # finishing a merge
+	chomp( my @merging = <$merge> );
+	push @heads, @merging;
+}
+for my $head ( @heads ) {
+	exit 0 if system( "git merge-base --is-ancestor $sha $head 2>/dev/null" ) == 0;
+}
+
+say STDERR "$remote/$branch has commits that you don't have.";
+say STDERR "Commit aborted. Use 'git pull --rebase --autostash $remote $branch' and stage your changes again, or use --no-verify.";
+exit 1;
